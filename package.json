@@ -1,0 +1,38 @@
+{
+  "name": "aura-ai",
+  "private": true,
+  "version": "1.0.0",
+  "type": "commonjs",
+  "scripts": {
+    "dev": "concurrently -k \"pnpm --filter @aura/api dev\" \"pnpm --filter @aura/worker dev\" \"pnpm --filter @aura/web dev\"",
+    "build": "pnpm -r --filter './apps/*' --filter './packages/*' build",
+    "typecheck": "pnpm -r --filter './apps/*' --filter './packages/*' typecheck",
+    "lint": "eslint apps packages",
+    "format": "prettier --write \"apps/**/*.{ts,tsx,json}\" \"packages/**/*.{ts,tsx,json}\"",
+    "format:check": "prettier --check \"apps/**/*.{ts,tsx,json}\" \"packages/**/*.{ts,tsx,json}\"",
+    "test": "pnpm --filter @aura/api test && pnpm --filter @aura/worker test",
+    "test:e2e": "pnpm --filter @aura/web test:e2e",
+    "db:generate": "pnpm --filter @aura/db db:generate",
+    "db:migrate": "pnpm --filter @aura/db db:migrate",
+    "db:seed": "pnpm --filter @aura/db db:seed",
+    "v2:typecheck": "pnpm -r --filter './apps/*' --filter './packages/*' typecheck",
+    "v2:lint": "eslint apps packages",
+    "v2:format:check": "prettier --check \"apps/**/*.{ts,tsx,json}\" \"packages/**/*.{ts,tsx,json}\"",
+    "v2:test": "pnpm --filter @aura/api test && pnpm --filter @aura/worker test",
+    "v2:db:generate": "pnpm --filter @aura/db db:generate",
+    "v2:db:migrate": "pnpm --filter @aura/db db:migrate",
+    "v2:api:dev": "pnpm --filter @aura/api dev",
+    "v2:worker:dev": "pnpm --filter @aura/worker dev",
+    "v2:web:dev": "pnpm --filter @aura/web dev",
+    "v2:web:build": "pnpm --filter @aura/web build"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "concurrently": "^9.1.2",
+    "eslint": "^10.17.0",
+    "prettier": "^3.10.2",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.75.0"
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "version": "7",
+  "dialect": "mysql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "5",
+      "when": 1797093729116,
+      "tag": "0000_fat_moondragon",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "5",
+      "when": 1797175311704,
+      "tag": "0001_real_sage",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "5",
+      "when": 1797175659283,
+      "tag": "0002_dashing_lilith",
+      "breakpoints": true
+    }
+  ]
+}
