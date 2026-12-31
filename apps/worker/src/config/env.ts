@@ -35,6 +35,8 @@ export function loadWorkerEnv(rawEnv: NodeJS.ProcessEnv = process.env): WorkerEn
   if (rawEnv === process.env) {
     dotenv.config({ path: path.resolve(process.cwd(), '../../.env.v2') });
     dotenv.config({ path: path.resolve(process.cwd(), '.env.v2') });
+    dotenv.config({ path: path.resolve(process.cwd(), '../../.env') });
+    dotenv.config({ path: path.resolve(process.cwd(), '.env') });
   }
 
   const parsed = WorkerEnvSchema.safeParse(rawEnv);

@@ -42,6 +42,7 @@ export interface BuildAppOptions {
 export async function buildApp(options: BuildAppOptions): Promise<FastifyInstance> {
   const { env } = options;
   const app = Fastify({
+    trustProxy: true,
     logger: buildLoggerOptions(env),
     requestIdHeader: 'x-request-id',
     genReqId: (req) => {

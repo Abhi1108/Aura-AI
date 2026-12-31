@@ -6,6 +6,10 @@
   "scripts": {
     "dev": "concurrently -k \"pnpm --filter @aura/api dev\" \"pnpm --filter @aura/worker dev\" \"pnpm --filter @aura/web dev\"",
     "build": "pnpm -r --filter './apps/*' --filter './packages/*' build",
+    "api:start": "pnpm --filter @aura/api start",
+    "worker:start": "pnpm --filter @aura/worker start",
+    "web:build": "pnpm --filter @aura/web build",
+    "web:start": "pnpm --filter @aura/web start",
     "typecheck": "pnpm -r --filter './apps/*' --filter './packages/*' typecheck",
     "lint": "eslint apps packages",
     "format": "prettier --write \"apps/**/*.{ts,tsx,json}\" \"packages/**/*.{ts,tsx,json}\"",

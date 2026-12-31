@@ -12,6 +12,7 @@ const EnvSchema = z.object({
   JWT_ACCESS_SECRET: z.string().min(32),
   JWT_REFRESH_SECRET: z.string().min(32),
   ENCRYPTION_KEY: z.string().regex(/^[0-9a-fA-F]{64}$/, 'Must be a 64-char hex AES-256 key'),
+  COOKIE_SECURE: z.enum(['true', 'false']).optional(),
 });
 
 export type AppEnv = z.infer<typeof EnvSchema>;
@@ -21,6 +22,8 @@ export function loadEnv(rawEnv: NodeJS.ProcessEnv = process.env): AppEnv {
   if (rawEnv === process.env) {
     dotenv.config({ path: path.resolve(process.cwd(), '../../.env.v2') });
     dotenv.config({ path: path.resolve(process.cwd(), '.env.v2') });
+    dotenv.config({ path: path.resolve(process.cwd(), '../../.env') });
+    dotenv.config({ path: path.resolve(process.cwd(), '.env') });
   }
 
   const parsed = EnvSchema.safeParse(rawEnv);

@@ -82,6 +82,12 @@ export async function verifyRefreshToken(
   };
 }
 
+function resolveCookieSecure(env: AppEnv): boolean {
+  if (env.COOKIE_SECURE === 'true') return true;
+  if (env.COOKIE_SECURE === 'false') return false;
+  return env.NODE_ENV === 'production';
+}
+
 /** Sets HTTP-only access and refresh session cookies on the Fastify reply. */
 export function setAuthCookies(
   reply: FastifyReply,
@@ -89,7 +95,7 @@ export function setAuthCookies(
   refreshToken: string,
   env: AppEnv,
 ): void {
-  const secure = env.NODE_ENV === 'production';
+  const secure = resolveCookieSecure(env);
   reply.setCookie(ACCESS_COOKIE_NAME, accessToken, {
     httpOnly: true,
     secure,
@@ -108,7 +114,7 @@ export function setAuthCookies(
 
 /** Clears both authentication cookies on logout or session failure. */
 export function clearAuthCookies(reply: FastifyReply, env: AppEnv): void {
-  const secure = env.NODE_ENV === 'production';
+  const secure = resolveCookieSecure(env);
   reply.clearCookie(ACCESS_COOKIE_NAME, {
     httpOnly: true,
     secure,
