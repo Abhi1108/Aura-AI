@@ -10,7 +10,7 @@ if [ ! -f .env.v2 ] && [ ! -f .env ]; then
 fi
 
 echo "==> Installing workspace dependencies"
-pnpm install --frozen-lockfile
+PNPM_CONFIG_MINIMUM_RELEASE_AGE=0 pnpm install --frozen-lockfile
 
 echo "==> Applying Drizzle MySQL migrations"
 pnpm --filter @aura/db db:migrate

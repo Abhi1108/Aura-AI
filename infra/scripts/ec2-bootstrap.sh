@@ -11,7 +11,7 @@ if ! command -v node >/dev/null 2>&1 || [ "$(node -v | cut -d. -f1 | tr -d v)" -
   sudo apt-get install -y nodejs
 fi
 
-sudo npm install -g pnpm pm2
+sudo npm install -g pnpm@9.15.4 pm2
 
 # Install AWS RDS global TLS certificate bundle
 sudo mkdir -p /etc/ssl/certs
