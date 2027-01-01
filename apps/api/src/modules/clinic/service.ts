@@ -261,21 +261,25 @@ async function resolveOrgCalApiKey(
     )
     .limit(1);
 
-  if (!integration) return null;
+  if (!integration) {
+    return process.env.CAL_API_KEY?.trim() || process.env.CALCOM_API_KEY?.trim() || null;
+  }
 
   try {
     const decrypted = decryptSecret(integration.encryptedConfig, encryptionKey);
     const trimmed = decrypted.trim();
-    if (!trimmed) return null;
+    if (!trimmed) {
+      return process.env.CAL_API_KEY?.trim() || process.env.CALCOM_API_KEY?.trim() || null;
+    }
     if (trimmed.startsWith('{')) {
       const parsed = JSON.parse(trimmed) as { apiKey?: unknown };
       return typeof parsed.apiKey === 'string' && parsed.apiKey.trim()
         ? parsed.apiKey.trim()
-        : null;
+        : process.env.CAL_API_KEY?.trim() || process.env.CALCOM_API_KEY?.trim() || null;
     }
     return trimmed;
   } catch {
-    return null;
+    return process.env.CAL_API_KEY?.trim() || process.env.CALCOM_API_KEY?.trim() || null;
   }
 }
 

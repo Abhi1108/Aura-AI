@@ -12,6 +12,8 @@
     "db:migrate": "drizzle-kit migrate",
     "db:push": "drizzle-kit push",
     "db:seed": "tsx src/seed.ts",
+    "db:seed:demo": "tsx src/scripts/seed-demo.ts",
+    "db:flush:demo": "tsx src/scripts/flush-demo.ts",
     "db:migrate:neon": "tsx src/scripts/migrate-from-neon.ts"
   },
   "dependencies": {

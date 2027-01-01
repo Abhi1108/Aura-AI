@@ -19,6 +19,8 @@
     "db:generate": "pnpm --filter @aura/db db:generate",
     "db:migrate": "pnpm --filter @aura/db db:migrate",
     "db:seed": "pnpm --filter @aura/db db:seed",
+    "db:seed:demo": "pnpm --filter @aura/db db:seed:demo",
+    "db:flush:demo": "pnpm --filter @aura/db db:flush:demo",
     "v2:typecheck": "pnpm -r --filter './apps/*' --filter './packages/*' typecheck",
     "v2:lint": "eslint apps packages",
     "v2:format:check": "prettier --check \"apps/**/*.{ts,tsx,json}\" \"packages/**/*.{ts,tsx,json}\"",
