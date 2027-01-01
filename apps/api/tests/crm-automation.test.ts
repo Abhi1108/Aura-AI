@@ -134,6 +134,7 @@ describe('CRM, Outreach, Playbooks, Public Chatbot & Automations API (MySQL inte
       'outreach_emails',
       'campaigns',
       'icps',
+      'organization_integrations',
       'clinic_playbooks',
       'clinic_settings',
       'contact_consents',

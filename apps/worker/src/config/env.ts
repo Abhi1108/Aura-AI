@@ -7,9 +7,14 @@ const WorkerEnvSchema = z.object({
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
   DATABASE_URL: z.string().url().startsWith('mysql://'),
   WORKER_POLL_INTERVAL_MS: z.coerce.number().int().min(100).max(60_000).default(2000),
-  WORKER_QUEUES: z.string().min(1).default('default,automations,webhooks,maintenance'),
+  WORKER_QUEUES: z
+    .string()
+    .min(1)
+    .default('default,automations,webhooks,bulk_calling,maintenance'),
   WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(20).default(2),
   RETENTION_INTERVAL_MS: z.coerce.number().int().min(10_000).max(86_400_000).default(300_000),
+  IMAP_SYNC_INTERVAL_MS: z.coerce.number().int().min(10_000).max(3_600_000).default(120_000),
+  REMINDER_INTERVAL_MS: z.coerce.number().int().min(10_000).max(3_600_000).default(300_000),
   ENCRYPTION_KEY: z
     .string()
     .regex(/^[0-9a-fA-F]{64}$/, 'Must be a 64-char hex AES-256 key')

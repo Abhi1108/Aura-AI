@@ -8,6 +8,7 @@ import {
   CreateAiQuestionSchema,
   CreateKeywordSchema,
   KeywordIdParamSchema,
+  ScanKeywordsBodySchema,
   ToggleFixBodySchema,
 } from './schema';
 import {
@@ -15,6 +16,7 @@ import {
   getPublicAuditShareReport,
   getVisibilityAuditDashboard,
   runVisibilityAiCheck,
+  scanVisibilityKeywords,
   toggleVisibilityFix,
   upsertVisibilityAiQuestion,
   upsertVisibilityKeyword,
@@ -58,6 +60,23 @@ export async function registerVisibilityRoutes(
           );
           const response: ApiSuccessResponse<typeof keyword> = { data: keyword };
           return reply.code(201).send(response);
+        },
+      );
+
+      visApp.post(
+        '/keywords/scan',
+        { preHandler: [requireRole('admin', 'leader')] },
+        async (request) => {
+          const body = ScanKeywordsBodySchema.parse(request.body ?? {});
+          const result = await scanVisibilityKeywords(visApp.db, {
+            organizationId: request.authUser!.organizationId,
+            userId: request.authUser!.id,
+            input: body,
+            encryptionKey: visApp.env.ENCRYPTION_KEY,
+            callProvider: options.aiCallProvider,
+          });
+          const response: ApiSuccessResponse<typeof result> = { data: result };
+          return response;
         },
       );
 

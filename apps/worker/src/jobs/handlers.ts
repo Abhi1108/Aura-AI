@@ -2,18 +2,13 @@ import { executeAutomationStepGraph } from '@aura/ai';
 import {
   aiResponseCache,
   and,
-  asc,
   automationRuns,
   automations,
-  bulkCampaigns,
-  bulkContacts,
-  contactConsents,
-  emailReplyState,
+  calls,
+  clinicSettings,
   eq,
   inArray,
-  isNull,
   lt,
-  lte,
   or,
   organizationIntegrations,
   userSessions,
@@ -21,19 +16,31 @@ import {
   type AuraDatabase,
   type WorkerJob,
 } from '@aura/db';
+import type { SmtpSender } from '@aura/shared/server';
 import type { Logger } from 'pino';
+import { syncOrgImapReplies, type ImapMessageFetcher } from './imap-sync';
+import {
+  dispatchAutomationStepAction,
+  runAppointmentReminders,
+  runBulkCallTick,
+} from './outbound-dispatch';
+import { processPersistedWebhookEvent } from './webhook-processor';
 import { enqueueJob } from './worker-queue';
 
 export interface WorkerJobContext {
   db: AuraDatabase;
   logger: Logger;
+  encryptionKey?: string;
+  fetchImpl?: typeof fetch;
+  smtpSender?: SmtpSender;
+  imapFetcher?: ImapMessageFetcher;
 }
 
 export type JobHandler = (job: WorkerJob, ctx: WorkerJobContext) => Promise<void>;
 export type JobHandlerRegistry = Map<string, JobHandler>;
 
-const MAX_WEBHOOK_ATTEMPTS = 5;
 const DEFAULT_SESSION_RETENTION_DAYS = 30;
+const DEFAULT_RECORDING_RETENTION_DAYS = 180;
 
 function readPositiveNumber(value: unknown): number | null {
   const num = typeof value === 'number' ? value : Number(value);
@@ -50,13 +57,13 @@ function readStepDelayMs(step: Record<string, unknown> | undefined): number {
 }
 
 /**
- * Retries persisted inbound webhook events (`webhook_events`) with dead-lettering
- * after maximum retry attempts.
+ * Processes or retries persisted inbound webhook events (`webhook_events`),
+ * persisting domain messages/bookings idempotently or dead-lettering after retries.
  */
-export async function handleWebhookRetry(job: WorkerJob, ctx: WorkerJobContext): Promise<void> {
+export async function handleWebhookEventJob(job: WorkerJob, ctx: WorkerJobContext): Promise<void> {
   const webhookEventId = readPositiveNumber(job.payload.webhookEventId);
   if (!webhookEventId) {
-    throw new Error('webhook_retry payload requires a valid webhookEventId');
+    throw new Error('webhook job payload requires a valid webhookEventId');
   }
 
   const filters = [eq(webhookEvents.id, webhookEventId)];
@@ -71,56 +78,16 @@ export async function handleWebhookRetry(job: WorkerJob, ctx: WorkerJobContext):
     .limit(1);
 
   if (!event) {
-    ctx.logger.warn({ jobId: job.id, webhookEventId }, 'Webhook event not found; skipping retry');
+    ctx.logger.warn({ jobId: job.id, webhookEventId }, 'Webhook event not found; skipping');
     return;
   }
 
-  if (event.status === 'processed' || event.status === 'dead_letter') {
-    return;
-  }
-
-  if (event.attempts >= MAX_WEBHOOK_ATTEMPTS) {
-    await ctx.db
-      .update(webhookEvents)
-      .set({
-        status: 'dead_letter',
-        lastError: event.lastError ?? 'Maximum webhook retry attempts exceeded',
-      })
-      .where(eq(webhookEvents.id, event.id));
-    return;
-  }
-
-  if (!event.signatureVerified) {
-    await ctx.db
-      .update(webhookEvents)
-      .set({
-        status: 'dead_letter',
-        attempts: event.attempts + 1,
-        lastError: 'Webhook signature not verified',
-      })
-      .where(eq(webhookEvents.id, event.id));
-    return;
-  }
-
-  await ctx.db
-    .update(webhookEvents)
-    .set({
-      status: 'processed',
-      attempts: event.attempts + 1,
-      processedAt: new Date(),
-      lastError: null,
-    })
-    .where(eq(webhookEvents.id, event.id));
-
-  ctx.logger.info(
-    { jobId: job.id, webhookEventId: event.id, platform: event.platform },
-    'Webhook event processed on retry',
-  );
+  await processPersistedWebhookEvent(ctx.db, event, ctx.logger);
 }
 
 /**
- * Executes the current step of an `automation_runs` instance and enqueues the next
- * `automation_step` job when additional steps remain.
+ * Executes the current step of an `automation_runs` instance via LangGraph, dispatches
+ * live channel actions when configured, and enqueues the next step when present.
  */
 export async function handleAutomationStep(job: WorkerJob, ctx: WorkerJobContext): Promise<void> {
   const automationRunId = readPositiveNumber(job.payload.automationRunId);
@@ -188,6 +155,13 @@ export async function handleAutomationStep(job: WorkerJob, ctx: WorkerJobContext
       ? (stepValue as Record<string, unknown>)
       : { raw: stepValue };
 
+  const runContext = {
+    ...(run.context ?? {}),
+    entityType: run.entityType ?? null,
+    entityId: run.entityId ?? null,
+    automationName: automation.name,
+  };
+
   const graphOutcome = await executeAutomationStepGraph({
     db: ctx.db,
     organizationId: run.organizationId,
@@ -195,11 +169,22 @@ export async function handleAutomationStep(job: WorkerJob, ctx: WorkerJobContext
     automationRunId: run.id,
     stepIndex: currentStepIndex,
     step: stepRecord,
-    context: {
-      ...(run.context ?? {}),
-      entityType: run.entityType ?? null,
-      entityId: run.entityId ?? null,
-      automationName: automation.name,
+    context: runContext,
+  });
+
+  const dispatchOutcome = await dispatchAutomationStepAction(ctx.db, {
+    organizationId: run.organizationId,
+    entityType: run.entityType ?? null,
+    entityId: run.entityId ?? null,
+    actionType: graphOutcome.actionType,
+    step: stepRecord,
+    context: runContext,
+    aiGeneratedText: graphOutcome.aiGeneratedText,
+    deps: {
+      encryptionKey: ctx.encryptionKey,
+      fetchImpl: ctx.fetchImpl,
+      smtpSender: ctx.smtpSender,
+      logger: ctx.logger,
     },
   });
 
@@ -214,6 +199,7 @@ export async function handleAutomationStep(job: WorkerJob, ctx: WorkerJobContext
       summary: graphOutcome.summary,
       aiGeneratedText: graphOutcome.aiGeneratedText,
       tokensUsed: graphOutcome.tokensUsed,
+      delivery: dispatchOutcome,
       at: now.toISOString(),
     },
   ];
@@ -263,36 +249,19 @@ export async function handleAutomationStep(job: WorkerJob, ctx: WorkerJobContext
 }
 
 /**
- * Polls IMAP reply cursor state for an organization (or all enabled IMAP integrations)
- * and updates `email_reply_state.last_polled_at`.
+ * Syncs IMAP email replies for an organization (or all enabled IMAP integrations)
+ * and advances `email_reply_state.last_polled_at`.
  */
 export async function handleImapEmailSync(job: WorkerJob, ctx: WorkerJobContext): Promise<void> {
   const payloadOrgId = readPositiveNumber(job.payload.organizationId);
   const orgId = payloadOrgId ?? job.organizationId;
-  const now = new Date();
 
   if (orgId) {
-    const [integration] = await ctx.db
-      .select({ id: organizationIntegrations.id })
-      .from(organizationIntegrations)
-      .where(
-        and(
-          eq(organizationIntegrations.organizationId, orgId),
-          inArray(organizationIntegrations.provider, ['imap', 'smtp_imap']),
-          eq(organizationIntegrations.isEnabled, true),
-        ),
-      )
-      .limit(1);
-
-    await ctx.db
-      .insert(emailReplyState)
-      .values({ organizationId: orgId, lastPolledAt: now })
-      .onDuplicateKeyUpdate({ set: { lastPolledAt: now } });
-
-    ctx.logger.info(
-      { jobId: job.id, organizationId: orgId, configured: Boolean(integration) },
-      'IMAP email sync cursor updated',
-    );
+    await syncOrgImapReplies(ctx.db, orgId, {
+      encryptionKey: ctx.encryptionKey,
+      fetcher: ctx.imapFetcher,
+      logger: ctx.logger,
+    });
     return;
   }
 
@@ -306,122 +275,44 @@ export async function handleImapEmailSync(job: WorkerJob, ctx: WorkerJobContext)
       ),
     );
 
-  for (const row of integrations) {
-    await ctx.db
-      .insert(emailReplyState)
-      .values({ organizationId: row.organizationId, lastPolledAt: now })
-      .onDuplicateKeyUpdate({ set: { lastPolledAt: now } });
+  const uniqueOrgIds = Array.from(new Set(integrations.map((row) => row.organizationId)));
+  for (const id of uniqueOrgIds) {
+    await syncOrgImapReplies(ctx.db, id, {
+      encryptionKey: ctx.encryptionKey,
+      fetcher: ctx.imapFetcher,
+      logger: ctx.logger,
+    });
   }
 }
 
-/**
- * Advances active bulk-calling campaigns by checking voice consent/DND for due contacts
- * and marking completed campaigns when no pending contacts remain.
- */
+/** Advances active bulk-calling campaigns with Sarvam AI dispatch and DND enforcement. */
 export async function handleBulkCallTick(job: WorkerJob, ctx: WorkerJobContext): Promise<void> {
-  const campaignId = readPositiveNumber(job.payload.campaignId);
-  const orgId = readPositiveNumber(job.payload.organizationId) ?? job.organizationId;
+  await runBulkCallTick(ctx.db, job, {
+    encryptionKey: ctx.encryptionKey,
+    fetchImpl: ctx.fetchImpl,
+    smtpSender: ctx.smtpSender,
+    logger: ctx.logger,
+  });
+}
 
-  const filters = [
-    eq(bulkCampaigns.enabled, true),
-    inArray(bulkCampaigns.status, ['running', 'active', 'queued']),
-  ];
-  if (campaignId) filters.push(eq(bulkCampaigns.id, campaignId));
-  if (orgId) filters.push(eq(bulkCampaigns.organizationId, orgId));
-
-  const activeCampaigns = await ctx.db
-    .select()
-    .from(bulkCampaigns)
-    .where(and(...filters))
-    .orderBy(asc(bulkCampaigns.id))
-    .limit(10);
-
-  const now = new Date();
-  for (const campaign of activeCampaigns) {
-    const dueContacts = await ctx.db
-      .select()
-      .from(bulkContacts)
-      .where(
-        and(
-          eq(bulkContacts.campaignId, campaign.id),
-          eq(bulkContacts.organizationId, campaign.organizationId),
-          eq(bulkContacts.status, 'pending'),
-          or(isNull(bulkContacts.nextAttemptAt), lte(bulkContacts.nextAttemptAt, now)),
-        ),
-      )
-      .orderBy(asc(bulkContacts.id))
-      .limit(5);
-
-    if (dueContacts.length === 0) {
-      const [remainingPending] = await ctx.db
-        .select({ id: bulkContacts.id })
-        .from(bulkContacts)
-        .where(
-          and(
-            eq(bulkContacts.campaignId, campaign.id),
-            eq(bulkContacts.organizationId, campaign.organizationId),
-            eq(bulkContacts.status, 'pending'),
-          ),
-        )
-        .limit(1);
-
-      if (!remainingPending) {
-        await ctx.db
-          .update(bulkCampaigns)
-          .set({ status: 'completed', finishedAt: now })
-          .where(eq(bulkCampaigns.id, campaign.id));
-      }
-      continue;
-    }
-
-    for (const contact of dueContacts) {
-      const consentFilters = [];
-      if (contact.phoneE164) {
-        consentFilters.push(eq(contactConsents.phoneE164, contact.phoneE164));
-      }
-      if (contact.email) {
-        consentFilters.push(eq(contactConsents.email, contact.email.trim().toLowerCase()));
-      }
-
-      let blockedByConsent = false;
-      if (consentFilters.length > 0) {
-        const identifierFilter =
-          consentFilters.length === 1 ? consentFilters[0]! : or(...consentFilters)!;
-        const consents = await ctx.db
-          .select({ dnd: contactConsents.dnd, voiceOptIn: contactConsents.voiceOptIn })
-          .from(contactConsents)
-          .where(and(eq(contactConsents.organizationId, campaign.organizationId), identifierFilter));
-
-        blockedByConsent = consents.some((c) => c.dnd || !c.voiceOptIn);
-      }
-
-      if (blockedByConsent) {
-        await ctx.db
-          .update(bulkContacts)
-          .set({ status: 'skipped_dnd', lastAttemptAt: now })
-          .where(eq(bulkContacts.id, contact.id));
-        continue;
-      }
-
-      const nextAttempts = contact.attempts + 1;
-      const exhausted = nextAttempts >= campaign.maxAttempts;
-      await ctx.db
-        .update(bulkContacts)
-        .set({
-          attempts: nextAttempts,
-          lastAttemptAt: now,
-          status: exhausted ? 'queued_exhausted' : 'pending',
-          nextAttemptAt: exhausted
-            ? null
-            : new Date(now.getTime() + campaign.retryDelayMin * 60_000),
-        })
-        .where(eq(bulkContacts.id, contact.id));
-    }
-  }
+/** Sends scheduled appointment reminders within the 24-hour window. */
+export async function handleAppointmentReminder(
+  job: WorkerJob,
+  ctx: WorkerJobContext,
+): Promise<void> {
+  const orgId = readPositiveNumber(job.payload.organizationId) ?? job.organizationId ?? null;
+  const result = await runAppointmentReminders(ctx.db, orgId, {
+    encryptionKey: ctx.encryptionKey,
+    fetchImpl: ctx.fetchImpl,
+    smtpSender: ctx.smtpSender,
+    logger: ctx.logger,
+  });
+  ctx.logger.info({ jobId: job.id, ...result }, 'Appointment reminder sweep completed');
 }
 
 /**
- * Removes expired `ai_response_cache` rows and expired/old-revoked `user_sessions` rows.
+ * Purges expired `ai_response_cache`, expired/old-revoked `user_sessions`, and
+ * expired call recordings/transcripts according to organization retention settings.
  */
 export async function handleRetentionCleanup(job: WorkerJob, ctx: WorkerJobContext): Promise<void> {
   const now = new Date();
@@ -435,16 +326,45 @@ export async function handleRetentionCleanup(job: WorkerJob, ctx: WorkerJobConte
     .delete(userSessions)
     .where(or(lt(userSessions.expiresAt, now), lt(userSessions.revokedAt, revokedCutoff)));
 
+  const defaultRecordingDays =
+    readPositiveNumber(job.payload.recordingRetentionDays) ?? DEFAULT_RECORDING_RETENTION_DAYS;
+
+  const settingsRows = await ctx.db
+    .select({
+      organizationId: clinicSettings.organizationId,
+      consentConfig: clinicSettings.consentConfig,
+    })
+    .from(clinicSettings);
+
+  for (const row of settingsRows) {
+    const rawDays = (row.consentConfig as Record<string, unknown> | null)?.recordingRetentionDays;
+    const orgDays = readPositiveNumber(rawDays) ?? defaultRecordingDays;
+    const cutoff = new Date(now.getTime() - orgDays * 86_400_000);
+    await ctx.db
+      .update(calls)
+      .set({
+        recordingUrl: null,
+        transcript: null,
+        transcriptSummary: null,
+        transcriptionStatus: 'purged',
+      })
+      .where(and(eq(calls.organizationId, row.organizationId), lt(calls.startedAt, cutoff)));
+  }
+
   ctx.logger.info({ jobId: job.id, retentionDays }, 'Retention cleanup completed');
 }
 
 /** Creates the default pluggable registry of worker job handlers. */
 export function createDefaultJobHandlers(): JobHandlerRegistry {
   const registry: JobHandlerRegistry = new Map();
-  registry.set('webhook_retry', handleWebhookRetry);
+  registry.set('webhook_retry', handleWebhookEventJob);
+  registry.set('whatsapp.webhook', handleWebhookEventJob);
+  registry.set('meta.webhook', handleWebhookEventJob);
+  registry.set('cal.webhook', handleWebhookEventJob);
   registry.set('automation_step', handleAutomationStep);
   registry.set('imap_email_sync', handleImapEmailSync);
   registry.set('bulk_call_tick', handleBulkCallTick);
+  registry.set('appointment_reminder', handleAppointmentReminder);
   registry.set('retention_cleanup', handleRetentionCleanup);
   return registry;
 }

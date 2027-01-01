@@ -4,6 +4,7 @@ import {
   count,
   desc,
   eq,
+  inArray,
   or,
   sql,
   contacts,
@@ -30,6 +31,13 @@ import {
   sendWhatsAppTemplate,
   sendWhatsAppText,
 } from '../../integrations/whatsapp/client';
+import {
+  resolveSmtpConfig,
+  sendSmtpEmail,
+  tryDecryptIntegrationJson,
+  type SmtpConfig,
+  type SmtpSender,
+} from '@aura/shared/server';
 import { decryptSecret } from '../../lib/crypto';
 import type { AuthActor } from '../../middleware/auth';
 import { AppError } from '../../plugins/error-handler';
@@ -44,9 +52,10 @@ import type {
   SetMetaCommentVisibilityBody,
 } from './schema';
 
-/** Optional runtime dependencies for inbox operations (e.g. test fetch injection). */
+/** Optional runtime dependencies for inbox operations (e.g. test fetch/SMTP injection). */
 export interface InboxServiceOptions {
   fetchImpl?: typeof fetch;
+  smtpSender?: SmtpSender;
 }
 
 /** Unified conversation item returned by GET /api/v1/inbox. */
@@ -195,6 +204,32 @@ async function resolveMetaAccessToken(
     accessToken,
     graphVersion: config?.graphVersion,
   };
+}
+
+async function resolveInboxSmtpConfig(
+  db: AuraDatabase,
+  organizationId: number,
+  encryptionKey: string,
+): Promise<SmtpConfig | null> {
+  const rows = await db
+    .select({ encryptedConfig: organizationIntegrations.encryptedConfig })
+    .from(organizationIntegrations)
+    .where(
+      and(
+        eq(organizationIntegrations.organizationId, organizationId),
+        inArray(organizationIntegrations.provider, ['smtp', 'smtp_imap']),
+        eq(organizationIntegrations.isEnabled, true),
+      ),
+    )
+    .limit(2);
+
+  for (const row of rows) {
+    const parsed = tryDecryptIntegrationJson(row.encryptedConfig, encryptionKey);
+    const resolved = resolveSmtpConfig(parsed);
+    if (resolved) return resolved;
+  }
+
+  return resolveSmtpConfig(null);
 }
 
 /**
@@ -980,6 +1015,25 @@ export async function sendInboxReply(
     }
 
     const subject = replySubject || 'Reply from Aura Clinic';
+    const smtpConfig = await resolveInboxSmtpConfig(db, actor.organizationId, encryptionKey);
+    let externalId: string | null = null;
+    let messageStatus: 'queued' | 'sent' = 'queued';
+
+    if (smtpConfig) {
+      const deliver = options.smtpSender ?? sendSmtpEmail;
+      const sendRes = await deliver({
+        config: smtpConfig,
+        to: targetEmail,
+        subject,
+        text: messageText,
+      });
+      if (!sendRes.ok) {
+        throw new AppError(502, 'SMTP_DELIVERY_FAILED', sendRes.error);
+      }
+      externalId = sendRes.messageId;
+      messageStatus = 'sent';
+    }
+
     const [outreachInsert] = await db
       .insert(outreachEmails)
       .values({
@@ -990,7 +1044,8 @@ export async function sendInboxReply(
         toName,
         subject,
         body: messageText,
-        status: 'queued',
+        messageId: externalId,
+        status: messageStatus,
         sentAt: now,
       })
       .$returningId();
@@ -1006,7 +1061,7 @@ export async function sendInboxReply(
         channel: 'Email',
         subject,
         body: messageText,
-        status: 'Queued',
+        status: messageStatus === 'sent' ? 'Sent' : 'Queued',
         sentAt: now,
       });
     }
@@ -1021,7 +1076,7 @@ export async function sendInboxReply(
       totalTokens: 0,
       voiceSeconds: 0,
       estimatedCostUsd: '0.000000',
-      metadata: { conversationId: convId, messageId, status: 'queued' },
+      metadata: { conversationId: convId, messageId, status: messageStatus },
     });
 
     inboxEvents.emitMessage({
@@ -1038,8 +1093,8 @@ export async function sendInboxReply(
       channel: 'email',
       conversationId: convId,
       messageId,
-      status: 'queued',
-      externalId: null,
+      status: messageStatus,
+      externalId,
     };
   }
 

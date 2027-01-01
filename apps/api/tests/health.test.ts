@@ -91,4 +91,14 @@ describe('Health & Error Envelope Routes', () => {
       },
     });
   });
+
+  it('serves OpenAPI 3 specification on GET /api/v1/docs/json', async () => {
+    activeApp = await buildApp({ env: TEST_ENV, dbConnection: createMockDb(true) });
+    const res = await activeApp.inject({ method: 'GET', url: '/api/v1/docs/json' });
+
+    expect(res.statusCode).toBe(200);
+    const spec = res.json() as { openapi?: string; info?: { title?: string } };
+    expect(spec.openapi).toBe('3.0.3');
+    expect(spec.info?.title).toBe('Aura AI Platform API');
+  });
 });

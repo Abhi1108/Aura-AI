@@ -162,6 +162,17 @@ export default function ClinicAuditPage() {
     },
   });
 
+  const scanKeywordsMut = useMutation({
+    mutationFn: () => apiClient.post<{ scanned: number }>('/visibility-audit/keywords/scan', {}),
+    onSuccess: (res) => {
+      toast.success(`Scanned ${res.scanned} tracked keyword(s)`);
+      void queryClient.invalidateQueries({ queryKey: ['visibility-audit'] });
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiClientError ? err.message : 'Keyword scan failed');
+    },
+  });
+
   const data = auditQuery.data;
 
   return (
@@ -170,6 +181,15 @@ export default function ClinicAuditPage() {
         title="Clinic Visibility & AI SEO Audit"
         subtitle="Google Maps keyword rankings, multi-branch scores, and AI search engine brand mentions"
       >
+        <button
+          type="button"
+          className="co-btn"
+          disabled={scanKeywordsMut.isPending}
+          onClick={() => scanKeywordsMut.mutate()}
+        >
+          <Globe className="h-4 w-4" />
+          {scanKeywordsMut.isPending ? 'Scanning…' : 'Scan Keywords'}
+        </button>
         <button type="button" className="co-btn" onClick={() => setQModalOpen(true)}>
           <Sparkles className="h-4 w-4" />
           Add AI Prompt

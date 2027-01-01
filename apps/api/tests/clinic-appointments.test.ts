@@ -247,6 +247,7 @@ describe('Clinic OS API (MySQL integration)', () => {
     await app.dbPool.query('SET FOREIGN_KEY_CHECKS = 0');
     for (const table of [
       'security_audit_logs',
+      'organization_integrations',
       'clinic_settings',
       'clinic_reviews',
       'clinic_packages',
@@ -715,5 +716,17 @@ describe('Clinic OS API (MySQL integration)', () => {
     expect(reports.visits.total).toBe(1);
     expect(reports.packages.revenueSold).toBe(24000);
     expect(reports.reviews.averageRating).toBe(5);
+
+    const prevBucket = process.env.AWS_S3_BUCKET;
+    delete process.env.AWS_S3_BUCKET;
+    const presignRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/clinic/media/presign',
+      headers: { cookie: execCookie },
+      payload: { folder: 'logos', filename: 'aura-logo.png', contentType: 'image/png' },
+    });
+    if (prevBucket !== undefined) process.env.AWS_S3_BUCKET = prevBucket;
+    expect(presignRes.statusCode).toBe(503);
+    expect(presignRes.json().error.code).toBe('S3_NOT_CONFIGURED');
   });
 });

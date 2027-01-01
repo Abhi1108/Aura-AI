@@ -422,6 +422,49 @@ export function normalizeSarvamWebhookPayload(
   };
 }
 
+/**
+ * Extracts validated Sarvam Samvaad credentials from decrypted tenant JSON config
+ * with optional fallback to `process.env.SARVAM_*`. Returns `null` if incomplete.
+ */
+export function extractSarvamCredentials(
+  config: Record<string, unknown> | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): SarvamCredentials | null {
+  const c = config ?? {};
+  const apiKey = asString(c.apiKey ?? c.api_key ?? env.SARVAM_API_KEY).trim();
+  const orgId = asString(c.orgId ?? c.org_id ?? env.SARVAM_ORG_ID).trim();
+  const workspaceId = asString(c.workspaceId ?? c.workspace_id ?? env.SARVAM_WORKSPACE_ID).trim();
+  const appId = asString(c.appId ?? c.app_id ?? env.SARVAM_APP_ID ?? env.SARVAM_RIA_APP_ID).trim();
+  const connectionId = asString(
+    c.connectionId ?? c.connection_id ?? env.SARVAM_CONNECTION_ID,
+  ).trim();
+  const agentPhoneNumber = asString(
+    c.agentPhoneNumber ??
+      c.agent_phone_number ??
+      c.phoneNumber ??
+      env.SARVAM_AGENT_PHONE_NUMBER,
+  ).trim();
+  const webhookUrl =
+    asString(c.webhookUrl ?? c.webhook_url ?? env.SARVAM_WEBHOOK_URL).trim() || undefined;
+  const rawVersion = Number(c.appVersion ?? c.app_version ?? env.SARVAM_APP_VERSION);
+  const appVersion = Number.isFinite(rawVersion) && rawVersion > 0 ? rawVersion : undefined;
+
+  if (!apiKey || !orgId || !workspaceId || !appId || !connectionId || !agentPhoneNumber) {
+    return null;
+  }
+
+  return {
+    apiKey,
+    orgId,
+    workspaceId,
+    appId,
+    appVersion,
+    connectionId,
+    agentPhoneNumber,
+    webhookUrl,
+  };
+}
+
 /** Verifies an inbound Sarvam webhook secret using constant-time string comparison. */
 export function verifySarvamWebhookSecret(
   expectedSecret: string | null | undefined,

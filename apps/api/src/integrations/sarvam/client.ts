@@ -1,6 +1,7 @@
 export {
   SUPPORTED_VOICE_PROVIDERS,
   buildSarvamAgentVars,
+  extractSarvamCredentials,
   launchSarvamCall,
   normalizeSarvamWebhookPayload,
   sanitizeSarvamApiKey,

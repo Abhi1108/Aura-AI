@@ -650,7 +650,7 @@ describe('Dialer, Call Review, Webhooks & Bulk Calling API (MySQL integration)',
       .from(workerJobs)
       .where(eq(workerJobs.organizationId, orgId));
     expect(jobs).toHaveLength(1);
-    expect(jobs[0]!.jobType).toBe('bulk_campaign_tick');
+    expect(jobs[0]!.jobType).toBe('bulk_call_tick');
 
     const adminSettings = await app.inject({
       method: 'PATCH',

@@ -4,6 +4,7 @@ import {
   branches,
   contacts,
   eq,
+  inArray,
   organizationIntegrations,
   organizations,
   sql,
@@ -25,6 +26,7 @@ import type {
   AiCheckBody,
   CreateAiQuestionBody,
   CreateKeywordBody,
+  ScanKeywordsBody,
   VisibilityAiEngine,
 } from './schema';
 
@@ -644,6 +646,204 @@ export async function runVisibilityAiCheck(
     cached: aiResult.cached,
     tokensUsed: aiResult.tokensUsed,
     checkedAt: now,
+  };
+}
+
+function parseKeywordScanJson(rawText: string): {
+  currentRank: number | null;
+  mapsRank: number | null;
+  organicRank: number | null;
+  rankedUrl: string | null;
+  matchedName: string | null;
+  rating: string | null;
+  reviews: number | null;
+} {
+  const cleaned = rawText
+    .replace(/^```(?:json)?/i, '')
+    .replace(/```$/i, '')
+    .trim();
+  const match = /\{[\s\S]*\}/.exec(cleaned);
+  if (!match) {
+    return {
+      currentRank: null,
+      mapsRank: null,
+      organicRank: null,
+      rankedUrl: null,
+      matchedName: null,
+      rating: null,
+      reviews: null,
+    };
+  }
+  try {
+    const parsed = JSON.parse(match[0]) as Record<string, unknown>;
+    const toRank = (v: unknown) => {
+      const n = Number(v);
+      return Number.isInteger(n) && n >= 1 && n <= 100 ? n : null;
+    };
+    const mapsRank = toRank(parsed.mapsRank);
+    const organicRank = toRank(parsed.organicRank);
+    const currentRank = toRank(parsed.currentRank) ?? mapsRank ?? organicRank;
+    const rawRating = Number(parsed.rating);
+    const rating =
+      Number.isFinite(rawRating) && rawRating >= 1 && rawRating <= 5
+        ? rawRating.toFixed(1)
+        : null;
+    const rawReviews = Number(parsed.reviews);
+    const reviews = Number.isInteger(rawReviews) && rawReviews >= 0 ? rawReviews : null;
+    return {
+      currentRank,
+      mapsRank,
+      organicRank,
+      rankedUrl: typeof parsed.rankedUrl === 'string' ? parsed.rankedUrl.slice(0, 512) : null,
+      matchedName: typeof parsed.matchedName === 'string' ? parsed.matchedName.slice(0, 255) : null,
+      rating,
+      reviews,
+    };
+  } catch {
+    return {
+      currentRank: null,
+      mapsRank: null,
+      organicRank: null,
+      rankedUrl: null,
+      matchedName: null,
+      rating: null,
+      reviews: null,
+    };
+  }
+}
+
+/**
+ * Scans tracked visibility keywords using metered Gemini SEO/Maps evaluation
+ * and updates rank deltas, history, and organization audit timestamp.
+ */
+export async function scanVisibilityKeywords(
+  db: AuraDatabase,
+  params: {
+    organizationId: number;
+    userId: number;
+    input: ScanKeywordsBody;
+    encryptionKey: string;
+    callProvider?: AiProviderExecutor;
+  },
+) {
+  const { organizationId, userId, input, encryptionKey, callProvider } = params;
+  const filters = [eq(visibilityAuditKeywords.organizationId, organizationId)];
+  if (input.keywordIds && input.keywordIds.length > 0) {
+    filters.push(inArray(visibilityAuditKeywords.id, input.keywordIds));
+  }
+
+  const targetKeywords = await db
+    .select()
+    .from(visibilityAuditKeywords)
+    .where(and(...filters))
+    .orderBy(asc(visibilityAuditKeywords.id))
+    .limit(20);
+
+  if (targetKeywords.length === 0) {
+    return { scanned: 0, tokensUsed: 0, items: [] };
+  }
+
+  const [org] = await db
+    .select({ name: organizations.name, website: organizations.website })
+    .from(organizations)
+    .where(eq(organizations.id, organizationId))
+    .limit(1);
+
+  const engineMeta = ENGINE_CONFIG.gemini;
+  const apiKey = callProvider
+    ? undefined
+    : await resolveProviderApiKey(
+        db,
+        organizationId,
+        engineMeta.provider,
+        engineMeta.envKey,
+        encryptionKey,
+      );
+
+  const now = new Date();
+  let totalTokensUsed = 0;
+  const updatedItems: Array<{ id: number; keyword: string; currentRank: number | null }> = [];
+
+  for (const kw of targetKeywords) {
+    const prompt = [
+      `Estimate Google Search & Google Maps local ranking position (1-20 or null if not ranked) for:`,
+      `Business: ${org?.name ?? 'Aura Clinic'}`,
+      org?.website ? `Website: ${org.website}` : null,
+      `Branch: ${kw.branchName}, City: ${kw.targetCity}`,
+      `Keyword: "${kw.keyword}" (${kw.category})`,
+      'Reply strictly as JSON with keys: {"currentRank": number|null, "mapsRank": number|null, "organicRank": number|null, "matchedName": string|null, "rankedUrl": string|null, "rating": number|null, "reviews": number|null}.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const aiRes = await runMeteredAiPrompt(db, {
+      organizationId,
+      userId,
+      channel: 'visibility_keyword_scan',
+      provider: engineMeta.provider,
+      model: engineMeta.defaultModel,
+      prompt,
+      cacheTtlSeconds: input.cacheTtlSeconds,
+      apiKey,
+      callProvider,
+      metadata: { keywordId: kw.id },
+    });
+
+    totalTokensUsed += aiRes.tokensUsed;
+    const parsed = parseKeywordScanJson(aiRes.text);
+    const prevRank = kw.currentRank;
+    const rankChange =
+      prevRank !== null && parsed.currentRank !== null ? prevRank - parsed.currentRank : 0;
+
+    const history = Array.isArray(kw.history) ? [...kw.history] : [];
+    history.push({
+      rank: parsed.currentRank,
+      source: 'gemini_audit',
+      checkedAt: now.toISOString(),
+    });
+
+    await db
+      .update(visibilityAuditKeywords)
+      .set({
+        previousRank: prevRank,
+        currentRank: parsed.currentRank,
+        rankChange,
+        mapsRankPrev: kw.mapsRank,
+        mapsRank: parsed.mapsRank,
+        organicRankPrev: kw.organicRank,
+        organicRank: parsed.organicRank,
+        rankedUrl: parsed.rankedUrl,
+        matchedName: parsed.matchedName ?? org?.name ?? null,
+        rating: parsed.rating,
+        reviews: parsed.reviews,
+        source: 'gemini_audit',
+        lastError: null,
+        history: history.slice(-20),
+        lastCheckedAt: now,
+      })
+      .where(
+        and(
+          eq(visibilityAuditKeywords.id, kw.id),
+          eq(visibilityAuditKeywords.organizationId, organizationId),
+        ),
+      );
+
+    updatedItems.push({ id: kw.id, keyword: kw.keyword, currentRank: parsed.currentRank });
+  }
+
+  await db
+    .insert(visibilityAuditSummary)
+    .values({
+      organizationId,
+      openFixes: [],
+      lastAuditAt: now,
+    })
+    .onDuplicateKeyUpdate({ set: { lastAuditAt: now } });
+
+  return {
+    scanned: updatedItems.length,
+    tokensUsed: totalTokensUsed,
+    items: updatedItems,
   };
 }
 

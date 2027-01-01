@@ -23,12 +23,12 @@ import {
 import {
   DEFAULT_GEMINI_FAST_MODEL,
   buildSarvamAgentVars,
+  extractSarvamCredentials,
   launchSarvamCall,
   normalizeSarvamWebhookPayload,
   runMeteredAiPrompt,
   verifySarvamWebhookSecret,
   type AiProviderExecutor,
-  type SarvamCredentials,
 } from '@aura/ai';
 import { recordSecurityAudit } from '../../lib/audit';
 import { decryptSecret } from '../../lib/crypto';
@@ -142,36 +142,6 @@ async function getIntegrationConfig(
   } catch {
     return null;
   }
-}
-
-function extractSarvamCredentials(config: Record<string, unknown> | null): SarvamCredentials | null {
-  if (!config) return null;
-  const apiKey = asString(config.apiKey ?? config.api_key).trim();
-  const orgId = asString(config.orgId ?? config.org_id).trim();
-  const workspaceId = asString(config.workspaceId ?? config.workspace_id).trim();
-  const appId = asString(config.appId ?? config.app_id).trim();
-  const connectionId = asString(config.connectionId ?? config.connection_id).trim();
-  const agentPhoneNumber = asString(
-    config.agentPhoneNumber ?? config.agent_phone_number ?? config.phoneNumber,
-  ).trim();
-  const webhookUrl = asString(config.webhookUrl ?? config.webhook_url).trim() || undefined;
-  const rawVersion = Number(config.appVersion ?? config.app_version);
-  const appVersion = Number.isFinite(rawVersion) && rawVersion > 0 ? rawVersion : undefined;
-
-  if (!apiKey || !orgId || !workspaceId || !appId || !connectionId || !agentPhoneNumber) {
-    return null;
-  }
-
-  return {
-    apiKey,
-    orgId,
-    workspaceId,
-    appId,
-    appVersion,
-    connectionId,
-    agentPhoneNumber,
-    webhookUrl,
-  };
 }
 
 /**

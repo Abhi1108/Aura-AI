@@ -1,26 +1,43 @@
 import path from 'node:path';
 import {
   aiResponseCache,
+  appointments,
   automationRuns,
   automations,
+  bulkAttempts,
   bulkCampaigns,
   bulkContacts,
+  calls,
+  clinicSettings,
   closeDbPool,
   contactConsents,
+  contacts,
   createDbConnection,
+  emailReplies,
   emailReplyState,
   eq,
+  metaConversations,
+  metaMessages,
+  organizationIntegrations,
   organizations,
+  outreachEmails,
   runMigrations,
   userSessions,
   users,
   webhookEvents,
+  whatsappConversations,
+  whatsappMessages,
   workerJobs,
   type AuraDatabase,
   type DbPool,
 } from '@aura/db';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { createDefaultJobHandlers, registerJobHandler } from '../src/jobs/handlers';
+import { encryptSecret } from '@aura/shared/server';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  createDefaultJobHandlers,
+  executeWorkerJob,
+  registerJobHandler,
+} from '../src/jobs/handlers';
 import { claimNextJob, completeJob, enqueueJob, failJob } from '../src/jobs/worker-queue';
 import { createWorkerLogger } from '../src/lib/logger';
 import { processNextJob } from '../src/worker';
@@ -51,10 +68,22 @@ describe('Aura Background Worker Jobs (MySQL integration)', () => {
       'automation_runs',
       'automations',
       'webhook_events',
+      'email_replies',
       'email_reply_state',
+      'outreach_emails',
+      'whatsapp_messages',
+      'whatsapp_conversations',
+      'meta_messages',
+      'meta_conversations',
+      'appointments',
+      'calls',
+      'clinic_settings',
+      'bulk_attempts',
       'bulk_contacts',
       'bulk_campaigns',
+      'organization_integrations',
       'contact_consents',
+      'contacts',
       'ai_response_cache',
       'user_sessions',
       'users',
@@ -386,5 +415,352 @@ describe('Aura Background Worker Jobs (MySQL integration)', () => {
     const remainingSessions = await db.select().from(userSessions);
     expect(remainingSessions).toHaveLength(1);
     expect(remainingSessions[0]?.refreshTokenHash).toBe('active-session-hash-3');
+  });
+
+  it('persists whatsapp/meta/cal webhooks, syncs IMAP replies, dispatches bulk calls, sends reminders, and purges old call recordings', async () => {
+    const encryptionKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const handlers = createDefaultJobHandlers();
+
+    const [contactInsert] = await db
+      .insert(contacts)
+      .values({
+        organizationId: orgId,
+        firstName: 'Meera',
+        lastName: 'Nair',
+        email: 'meera@example.com',
+        phone: '+919876540001',
+        phoneE164: '+919876540001',
+        whatsapp: '+919876540001',
+      })
+      .$returningId();
+
+    await db.insert(contactConsents).values({
+      organizationId: orgId,
+      email: 'meera@example.com',
+      phoneE164: '+919876540001',
+      emailOptIn: true,
+      whatsappOptIn: true,
+      voiceOptIn: true,
+      dnd: false,
+      unsubscribeToken: 'unsub-meera-1',
+    });
+
+    // 1. whatsapp.webhook inbound STOP auto-opts out WhatsApp and stores message
+    const [waWh] = await db
+      .insert(webhookEvents)
+      .values({
+        organizationId: orgId,
+        platform: 'whatsapp',
+        eventType: 'messages',
+        signatureVerified: true,
+        payload: {
+          entry: [
+            {
+              changes: [
+                {
+                  value: {
+                    contacts: [{ wa_id: '919876540001', profile: { name: 'Meera Nair' } }],
+                    messages: [
+                      {
+                        id: 'wamid.inbound.1',
+                        from: '919876540001',
+                        timestamp: '1767200000',
+                        type: 'text',
+                        text: { body: 'STOP' },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          ],
+        },
+        status: 'pending',
+      })
+      .$returningId();
+
+    const waJob = await enqueueJob(db, {
+      organizationId: orgId,
+      queue: 'webhooks',
+      jobType: 'whatsapp.webhook',
+      payload: { webhookEventId: waWh!.id, organizationId: orgId },
+    });
+    const claimedWa = await claimNextJob(db, ['webhooks']);
+    expect(claimedWa?.id).toBe(waJob.id);
+    await executeWorkerJob(claimedWa!, { db, logger }, handlers);
+    await completeJob(db, claimedWa!.id);
+
+    const waConvs = await db.select().from(whatsappConversations);
+    expect(waConvs).toHaveLength(1);
+    expect(waConvs[0]?.state).toBe('inbound');
+    const waMsgs = await db.select().from(whatsappMessages);
+    expect(waMsgs).toHaveLength(1);
+    expect(waMsgs[0]?.body).toBe('STOP');
+    const [updatedConsent] = await db
+      .select()
+      .from(contactConsents)
+      .where(eq(contactConsents.phoneE164, '+919876540001'));
+    expect(updatedConsent?.whatsappOptIn).toBe(false);
+
+    // 2. cal.webhook creates appointment idempotently
+    const [calWh] = await db
+      .insert(webhookEvents)
+      .values({
+        organizationId: orgId,
+        platform: 'cal',
+        eventType: 'BOOKING_CREATED',
+        signatureVerified: true,
+        payload: {
+          triggerEvent: 'BOOKING_CREATED',
+          payload: {
+            uid: 'cal-uid-xyz-1',
+            startTime: new Date(Date.now() + 2 * 3600_000).toISOString(),
+            attendees: [
+              { name: 'Meera Nair', email: 'meera@example.com', phoneNumber: '+919876540001' },
+            ],
+          },
+        },
+        status: 'pending',
+      })
+      .$returningId();
+    const calJob = await enqueueJob(db, {
+      organizationId: orgId,
+      queue: 'webhooks',
+      jobType: 'cal.webhook',
+      payload: { webhookEventId: calWh!.id, organizationId: orgId },
+    });
+    const claimedCal = await claimNextJob(db, ['webhooks']);
+    expect(claimedCal?.id).toBe(calJob.id);
+    await executeWorkerJob(claimedCal!, { db, logger }, handlers);
+    await completeJob(db, claimedCal!.id);
+
+    const calAppts = await db.select().from(appointments);
+    expect(calAppts).toHaveLength(1);
+    expect(calAppts[0]?.calUid).toBe('cal-uid-xyz-1');
+
+    // 3. meta.webhook stores IG DM
+    const [metaWh] = await db
+      .insert(webhookEvents)
+      .values({
+        organizationId: orgId,
+        platform: 'meta',
+        eventType: 'messaging',
+        signatureVerified: true,
+        payload: {
+          object: 'instagram',
+          entry: [
+            {
+              messaging: [
+                {
+                  sender: { id: 'ig_sender_42' },
+                  timestamp: 1767200000,
+                  message: { mid: 'ig_mid_42', text: 'HydraFacial price?' },
+                },
+              ],
+            },
+          ],
+        },
+        status: 'pending',
+      })
+      .$returningId();
+    const metaJob = await enqueueJob(db, {
+      organizationId: orgId,
+      queue: 'webhooks',
+      jobType: 'meta.webhook',
+      payload: { webhookEventId: metaWh!.id, organizationId: orgId },
+    });
+    const claimedMeta = await claimNextJob(db, ['webhooks']);
+    expect(claimedMeta?.id).toBe(metaJob.id);
+    await executeWorkerJob(claimedMeta!, { db, logger }, handlers);
+    await completeJob(db, claimedMeta!.id);
+    expect(await db.select().from(metaConversations)).toHaveLength(1);
+    expect(await db.select().from(metaMessages)).toHaveLength(1);
+
+    // 4. imap_email_sync imports replies via injectable fetcher & links to contact/outreach
+    await db.insert(outreachEmails).values({
+      organizationId: orgId,
+      contactId: contactInsert!.id,
+      userId,
+      recipientEmail: 'meera@example.com',
+      subject: 'Your skin consult',
+      body: 'Hello!',
+      status: 'sent',
+    });
+    await db.insert(organizationIntegrations).values([
+      {
+        organizationId: orgId,
+        provider: 'smtp_imap',
+        encryptedConfig: encryptSecret(
+          JSON.stringify({
+            smtpHost: 'smtp.example.com',
+            smtpPort: 587,
+            smtpUser: 'desk@auralaser.co.in',
+            smtpPass: 'secret-smtp-pass',
+            imapHost: 'imap.example.com',
+            imapPort: 993,
+            imapUser: 'desk@auralaser.co.in',
+            imapPass: 'secret-imap-pass',
+          }),
+          encryptionKey,
+        ),
+        isEnabled: true,
+      },
+      {
+        organizationId: orgId,
+        provider: 'sarvam',
+        encryptedConfig: encryptSecret(
+          JSON.stringify({
+            apiKey: 'sarvam-key-123',
+            orgId: 'org_1',
+            workspaceId: 'ws_1',
+            appId: 'app_1',
+            connectionId: 'conn_1',
+            agentPhoneNumber: '+918065538555',
+          }),
+          encryptionKey,
+        ),
+        isEnabled: true,
+      },
+    ]);
+
+    const imapJob = await enqueueJob(db, {
+      organizationId: orgId,
+      queue: 'default',
+      jobType: 'imap_email_sync',
+      payload: { organizationId: orgId },
+    });
+    const claimedImap = await claimNextJob(db, ['default']);
+    expect(claimedImap?.id).toBe(imapJob.id);
+    await executeWorkerJob(
+      claimedImap!,
+      {
+        db,
+        logger,
+        encryptionKey,
+        imapFetcher: async () => [
+          {
+            messageId: '<reply-meera-1@example.com>',
+            fromEmail: 'meera@example.com',
+            fromName: 'Meera Nair',
+            subject: 'Re: Your skin consult',
+            body: 'Tomorrow 4 PM works!',
+            receivedAt: new Date(),
+          },
+        ],
+      },
+      handlers,
+    );
+    await completeJob(db, claimedImap!.id);
+    const syncedReplies = await db.select().from(emailReplies);
+    expect(syncedReplies).toHaveLength(1);
+    expect(syncedReplies[0]?.contactId).toBe(contactInsert!.id);
+
+    // 5. bulk_call_tick dispatches Sarvam call and records bulk_attempts
+    const [camp] = await db
+      .insert(bulkCampaigns)
+      .values({
+        organizationId: orgId,
+        name: 'Active Sarvam Batch',
+        enabled: true,
+        status: 'running',
+        maxAttempts: 2,
+      })
+      .$returningId();
+    const [callableRow] = await db
+      .insert(bulkContacts)
+      .values({
+        organizationId: orgId,
+        campaignId: camp!.id,
+        contactId: contactInsert!.id,
+        name: 'Meera Nair',
+        phoneE164: '+919876540001',
+        phone10: '9876540001',
+        status: 'pending',
+      })
+      .$returningId();
+
+    const mockFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        new Response(JSON.stringify({ request_id: 'sarvam-req-99' }), { status: 200 }),
+      );
+    const bulkJob = await enqueueJob(db, {
+      organizationId: orgId,
+      queue: 'bulk_calling',
+      jobType: 'bulk_call_tick',
+      payload: { campaignId: camp!.id, organizationId: orgId },
+    });
+    const claimedBulk = await claimNextJob(db, ['bulk_calling']);
+    expect(claimedBulk?.id).toBe(bulkJob.id);
+    await executeWorkerJob(
+      claimedBulk!,
+      { db, logger, encryptionKey, fetchImpl: mockFetch },
+      handlers,
+    );
+    await completeJob(db, claimedBulk!.id);
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const [calledRow] = await db
+      .select()
+      .from(bulkContacts)
+      .where(eq(bulkContacts.id, callableRow!.id));
+    expect(calledRow?.status).toBe('calling');
+    expect(calledRow?.lastRequestId).toBe('sarvam-req-99');
+    expect(await db.select().from(bulkAttempts)).toHaveLength(1);
+
+    // 6. appointment_reminder sends email reminder (since whatsappOptIn became false!)
+    const mockSmtp = vi.fn().mockResolvedValue({
+      ok: true,
+      messageId: '<rem-1@aura.local>',
+      accepted: ['meera@example.com'],
+    });
+    const remJob = await enqueueJob(db, {
+      organizationId: orgId,
+      queue: 'default',
+      jobType: 'appointment_reminder',
+      payload: { organizationId: orgId },
+    });
+    const claimedRem = await claimNextJob(db, ['default']);
+    expect(claimedRem?.id).toBe(remJob.id);
+    await executeWorkerJob(
+      claimedRem!,
+      { db, logger, encryptionKey, smtpSender: mockSmtp },
+      handlers,
+    );
+    await completeJob(db, claimedRem!.id);
+    expect(mockSmtp).toHaveBeenCalledTimes(1);
+    const [remAppt] = await db.select().from(appointments);
+    expect(remAppt?.reminderSentAt).toBeTruthy();
+
+    // 7. retention_cleanup purges call recordings older than clinicSettings recordingRetentionDays
+    await db.insert(clinicSettings).values({
+      organizationId: orgId,
+      clinicName: 'Aura Worker Test Clinic',
+      consentConfig: { recordingRetentionDays: 30 },
+    });
+    const oldCallDate = new Date(Date.now() - 45 * 86_400_000);
+    const [oldCall] = await db
+      .insert(calls)
+      .values({
+        organizationId: orgId,
+        provider: 'sarvam',
+        toPhone: '+919876540001',
+        status: 'completed',
+        recordingUrl: 'https://cdn.example.com/rec-old.mp3',
+        transcriptSummary: 'Old sensitive summary',
+        startedAt: oldCallDate,
+      })
+      .$returningId();
+    await enqueueJob(db, {
+      queue: 'maintenance',
+      jobType: 'retention_cleanup',
+      payload: { sessionRetentionDays: 30 },
+    });
+    const retOutcome = await processNextJob(db, ['maintenance'], handlers, logger, encryptionKey);
+    expect(retOutcome.status).toBe('completed');
+    const [purgedCall] = await db.select().from(calls).where(eq(calls.id, oldCall!.id));
+    expect(purgedCall?.recordingUrl).toBeNull();
+    expect(purgedCall?.transcriptSummary).toBeNull();
+    expect(purgedCall?.transcriptionStatus).toBe('purged');
   });
 });

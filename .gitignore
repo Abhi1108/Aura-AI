@@ -27,6 +27,7 @@ dist-ssr
 .env*
 !.env.example
 !.env.v2.example
+!.env.production.example
 .next
 *.tsbuildinfo
 test-results

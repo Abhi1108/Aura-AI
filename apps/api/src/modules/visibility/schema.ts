@@ -62,3 +62,11 @@ export type ToggleFixBody = z.infer<typeof ToggleFixBodySchema>;
 export const AuditShareTokenParamSchema = z.object({
   token: z.string().trim().min(8).max(96),
 });
+
+/** Request body for scanning tracked SEO/Maps keywords. */
+export const ScanKeywordsBodySchema = z.object({
+  keywordIds: z.array(z.coerce.number().int().positive()).max(50).optional(),
+  cacheTtlSeconds: z.coerce.number().int().min(0).max(86_400).default(3600),
+});
+
+export type ScanKeywordsBody = z.infer<typeof ScanKeywordsBodySchema>;

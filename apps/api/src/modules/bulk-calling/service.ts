@@ -440,7 +440,7 @@ export async function toggleBulkCampaign(
       .values({
         organizationId: actor.organizationId,
         queue: 'bulk_calling',
-        jobType: 'bulk_campaign_tick',
+        jobType: 'bulk_call_tick',
         payload: {
           campaignId,
           organizationId: actor.organizationId,

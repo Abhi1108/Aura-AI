@@ -26,6 +26,7 @@ export async function processNextJob(
   queues: string[],
   handlers: JobHandlerRegistry,
   logger: Logger,
+  encryptionKey?: string,
 ): Promise<ProcessJobOutcome> {
   const job = await claimNextJob(db, queues);
   if (!job) {
@@ -33,7 +34,7 @@ export async function processNextJob(
   }
 
   try {
-    await executeWorkerJob(job, { db, logger }, handlers);
+    await executeWorkerJob(job, { db, logger, encryptionKey }, handlers);
     await completeJob(db, job.id);
     logger.info({ jobId: job.id, jobType: job.jobType, queue: job.queue }, 'Worker job completed');
     return { claimed: true, jobId: job.id, jobType: job.jobType, status: 'completed' };
@@ -75,36 +76,58 @@ export function createWorkerRunner(options: {
   let stopping = false;
   let timer: NodeJS.Timeout | null = null;
   let lastRetentionEnqueuedAt = 0;
+  let lastImapEnqueuedAt = 0;
+  let lastReminderEnqueuedAt = 0;
   const inFlight = new Set<Promise<void>>();
   let stopPromise: Promise<void> | null = null;
 
-  async function maybeEnqueueRetention(): Promise<void> {
+  async function maybeEnqueuePeriodicJobs(): Promise<void> {
     const now = Date.now();
-    if (now - lastRetentionEnqueuedAt < env.RETENTION_INTERVAL_MS) {
-      return;
-    }
-    lastRetentionEnqueuedAt = now;
-    try {
+    const maintenanceQueue = queues.includes('maintenance')
+      ? 'maintenance'
+      : (queues[0] ?? 'default');
+    const defaultQueue = queues.includes('default') ? 'default' : (queues[0] ?? 'default');
+
+    if (now - lastRetentionEnqueuedAt >= env.RETENTION_INTERVAL_MS) {
+      lastRetentionEnqueuedAt = now;
       await enqueueJob(db, {
-        queue: queues.includes('maintenance') ? 'maintenance' : (queues[0] ?? 'default'),
+        queue: maintenanceQueue,
         jobType: 'retention_cleanup',
-        payload: { sessionRetentionDays: 30 },
-      });
-    } catch (err) {
-      logger.warn({ err }, 'Failed to enqueue scheduled retention_cleanup job');
+        payload: { sessionRetentionDays: 30, recordingRetentionDays: 180 },
+      }).catch((err) => logger.warn({ err }, 'Failed to enqueue scheduled retention_cleanup job'));
+    }
+
+    if (now - lastImapEnqueuedAt >= env.IMAP_SYNC_INTERVAL_MS) {
+      lastImapEnqueuedAt = now;
+      await enqueueJob(db, {
+        queue: defaultQueue,
+        jobType: 'imap_email_sync',
+        payload: {},
+      }).catch((err) => logger.warn({ err }, 'Failed to enqueue scheduled imap_email_sync job'));
+    }
+
+    if (now - lastReminderEnqueuedAt >= env.REMINDER_INTERVAL_MS) {
+      lastReminderEnqueuedAt = now;
+      await enqueueJob(db, {
+        queue: defaultQueue,
+        jobType: 'appointment_reminder',
+        payload: {},
+      }).catch((err) =>
+        logger.warn({ err }, 'Failed to enqueue scheduled appointment_reminder job'),
+      );
     }
   }
 
   async function tick(): Promise<void> {
     if (!running || stopping) return;
 
-    await maybeEnqueueRetention();
+    await maybeEnqueuePeriodicJobs();
 
     const slots = Math.max(1, env.WORKER_CONCURRENCY - inFlight.size);
     const batch: Promise<void>[] = [];
 
     for (let i = 0; i < slots; i += 1) {
-      const task = processNextJob(db, queues, handlers, logger)
+      const task = processNextJob(db, queues, handlers, logger, env.ENCRYPTION_KEY)
         .then(() => undefined)
         .catch((err) => {
           logger.error({ err }, 'Unexpected error in worker poll slot');

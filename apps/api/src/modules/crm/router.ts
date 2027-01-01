@@ -1,4 +1,5 @@
 import type { ApiSuccessResponse } from '@aura/shared';
+import type { SmtpSender } from '@aura/shared/server';
 import type { FastifyInstance } from 'fastify';
 import type { AiProviderExecutor } from '../../lib/ai-gateway';
 import { requireAuth } from '../../middleware/auth';
@@ -46,9 +47,10 @@ import {
   updateProposal,
 } from './service';
 
-/** Optional plugin configuration for injecting a custom AI executor (e.g., in tests). */
+/** Optional plugin configuration for injecting custom AI/SMTP executors (e.g., in tests). */
 export interface CrmRoutesOptions {
   aiCallProvider?: AiProviderExecutor;
+  smtpSender?: SmtpSender;
 }
 
 /**
@@ -183,6 +185,10 @@ export async function registerCrmRoutes(
         request.authUser!.organizationId,
         request.authUser!.id,
         body,
+        {
+          encryptionKey: crmApp.env.ENCRYPTION_KEY,
+          smtpSender: options.smtpSender,
+        },
       );
       const response: ApiSuccessResponse<typeof result> = { data: result };
       return reply.code(201).send(response);

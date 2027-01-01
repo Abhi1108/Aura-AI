@@ -74,6 +74,7 @@ describe('AI Gateway & Visibility Audit API (MySQL integration)', () => {
       'visibility_audit_ai_questions',
       'visibility_audit_keywords',
       'visibility_audit_summary',
+      'organization_integrations',
       'contacts',
       'security_audit_logs',
       'usage_ledger',
@@ -407,6 +408,31 @@ describe('AI Gateway & Visibility Audit API (MySQL integration)', () => {
     expect(dashRes.json().data.aiQuestions).toHaveLength(1);
     expect(dashRes.json().data.aiQuestions[0].results.gemini.mentioned).toBe(true);
     expect(dashRes.json().data.summary.doneFixIds).toEqual(['ai-gemini']);
+
+    // Scan tracked keywords via metered Gemini prompt
+    mockRouteProvider.mockResolvedValueOnce({
+      text: JSON.stringify({
+        currentRank: 2,
+        mapsRank: 2,
+        organicRank: 4,
+        matchedName: 'Aura Laser & Cosmetic Clinic',
+        rankedUrl: 'https://auralaserclinic.com',
+        rating: 4.9,
+        reviews: 310,
+      }),
+      promptTokens: 30,
+      completionTokens: 25,
+      totalTokens: 55,
+    });
+    const scanRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/visibility-audit/keywords/scan',
+      headers: { cookie: adminCookie },
+      payload: { keywordIds: [keywordId], cacheTtlSeconds: 0 },
+    });
+    expect(scanRes.statusCode).toBe(200);
+    expect(scanRes.json().data.scanned).toBe(1);
+    expect(scanRes.json().data.items[0].currentRank).toBe(2);
 
     // Delete keyword
     const delRes = await app.inject({

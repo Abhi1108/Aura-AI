@@ -1,6 +1,8 @@
 import type { ApiSuccessResponse } from '@aura/shared';
 import type { FastifyInstance } from 'fastify';
+import { createPresignedS3Upload, resolveS3Config } from '../../integrations/s3/client';
 import { requireAuth, requireRole } from '../../middleware/auth';
+import { AppError } from '../../plugins/error-handler';
 import {
   CompleteAppointmentSchema,
   CreateAppointmentSchema,
@@ -15,6 +17,7 @@ import {
   ListVisitsQuerySchema,
   OrgSlugParamSchema,
   OverviewQuerySchema,
+  PresignMediaUploadSchema,
   ReplyReviewSchema,
   ReportsQuerySchema,
   RetentionQuerySchema,
@@ -251,6 +254,25 @@ export async function registerClinicRoutes(app: FastifyInstance): Promise<void> 
         query,
       );
       return { data: result };
+    });
+
+    clinicApp.post('/media/presign', async (request) => {
+      const s3Config = resolveS3Config();
+      if (!s3Config) {
+        throw new AppError(
+          503,
+          'S3_NOT_CONFIGURED',
+          'AWS S3 storage is not configured (set AWS_S3_BUCKET and AWS_REGION)',
+        );
+      }
+      const body = PresignMediaUploadSchema.parse(request.body);
+      const presigned = await createPresignedS3Upload(s3Config, {
+        organizationId: request.authUser!.organizationId,
+        folder: body.folder,
+        filename: body.filename,
+        contentType: body.contentType,
+      });
+      return { data: presigned };
     });
     },
     { prefix: '/clinic' },

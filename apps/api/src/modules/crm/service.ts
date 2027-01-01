@@ -10,6 +10,7 @@ import {
   desc,
   eq,
   icps,
+  inArray,
   or,
   organizationIntegrations,
   organizations,
@@ -27,6 +28,13 @@ import {
   type Touchpoint,
 } from '@aura/db';
 import { runMeteredAiPrompt, type AiProviderExecutor } from '@aura/ai';
+import {
+  resolveSmtpConfig,
+  sendSmtpEmail,
+  tryDecryptIntegrationJson,
+  type SmtpConfig,
+  type SmtpSender,
+} from '@aura/shared/server';
 import { decryptSecret } from '../../lib/crypto';
 import { AppError } from '../../plugins/error-handler';
 import {
@@ -94,6 +102,34 @@ async function resolveProviderApiKey(
   const envKey = PROVIDER_ENV_KEYS[provider];
   const envValue = envKey ? process.env[envKey] : undefined;
   return envValue && envValue.trim() ? envValue.trim() : undefined;
+}
+
+async function resolveOrgSmtpConfig(
+  db: AuraDatabase,
+  organizationId: number,
+  encryptionKey?: string,
+): Promise<SmtpConfig | null> {
+  if (encryptionKey) {
+    const rows = await db
+      .select({ encryptedConfig: organizationIntegrations.encryptedConfig })
+      .from(organizationIntegrations)
+      .where(
+        and(
+          eq(organizationIntegrations.organizationId, organizationId),
+          inArray(organizationIntegrations.provider, ['smtp', 'smtp_imap']),
+          eq(organizationIntegrations.isEnabled, true),
+        ),
+      )
+      .limit(2);
+
+    for (const row of rows) {
+      const parsed = tryDecryptIntegrationJson(row.encryptedConfig, encryptionKey);
+      const resolved = resolveSmtpConfig(parsed);
+      if (resolved) return resolved;
+    }
+  }
+
+  return resolveSmtpConfig(null);
 }
 
 async function getOrgContactOrThrow(
@@ -526,6 +562,7 @@ export async function sendOutreachEmail(
   organizationId: number,
   userId: number,
   input: SendOutreachBody,
+  options: { encryptionKey?: string; smtpSender?: SmtpSender } = {},
 ): Promise<{
   email: OutreachEmail;
   touchpoint: Touchpoint | null;
@@ -587,7 +624,28 @@ export async function sendOutreachEmail(
   );
 
   const now = new Date();
-  const messageId = `<${crypto.randomUUID()}@aura-clinic.local>`;
+  let messageId = `<${crypto.randomUUID()}@aura-clinic.local>`;
+  const smtpConfig = await resolveOrgSmtpConfig(db, organizationId, options.encryptionKey);
+  if (smtpConfig) {
+    const deliver = options.smtpSender ?? sendSmtpEmail;
+    const delivery = await deliver({
+      config: smtpConfig,
+      to: recipientEmail,
+      subject: input.subject,
+      text: bodyWithUnsubscribe,
+      headers: {
+        'List-Unsubscribe': `<${unsubscribeUrl}>`,
+        'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+      },
+    });
+    if (!delivery.ok) {
+      throw new AppError(502, 'SMTP_DELIVERY_FAILED', delivery.error);
+    }
+    if (delivery.messageId) {
+      messageId = delivery.messageId;
+    }
+  }
+
   const toName =
     input.toName ??
     (contact ? `${contact.firstName} ${contact.lastName}`.trim() || null : null);

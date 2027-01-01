@@ -27,6 +27,7 @@ import {
 import cookie from '@fastify/cookie';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { SmtpSender } from '@aura/shared/server';
 import type { AppEnv } from '../src/config/env';
 import { verifyMetaHmacSignature } from '../src/integrations/whatsapp/client';
 import { encryptSecret } from '../src/lib/crypto';
@@ -85,6 +86,7 @@ describe('Omnichannel Inbox, SSE, Meta/WhatsApp Adapters & Webhooks (MySQL integ
   let adminCookie = '';
   let otherOrgCookie = '';
   const mockFetch = vi.fn<typeof fetch>();
+  const mockSmtp = vi.fn<SmtpSender>();
 
   beforeAll(async () => {
     const conn = createDbConnection(TEST_DB_URL);
@@ -105,7 +107,10 @@ describe('Omnichannel Inbox, SSE, Meta/WhatsApp Adapters & Webhooks (MySQL integ
       async (v1) => {
         await v1.register(registerAuthRoutes, { prefix: '/auth' });
         await v1.register(registerConsentRoutes);
-        await v1.register(registerInboxRoutes, { fetchImpl: mockFetch });
+        await v1.register(registerInboxRoutes, {
+          fetchImpl: mockFetch,
+          smtpSender: mockSmtp,
+        });
         await v1.register(registerWebhookRoutes, { prefix: '/webhooks' });
       },
       { prefix: '/api/v1' },
@@ -120,6 +125,7 @@ describe('Omnichannel Inbox, SSE, Meta/WhatsApp Adapters & Webhooks (MySQL integ
 
   beforeEach(async () => {
     mockFetch.mockReset();
+    mockSmtp.mockReset();
 
     await app.dbPool.query('SET FOREIGN_KEY_CHECKS = 0');
     for (const table of [
@@ -803,5 +809,45 @@ describe('Omnichannel Inbox, SSE, Meta/WhatsApp Adapters & Webhooks (MySQL integ
     expect(fullStream).toContain('event: connected');
     expect(fullStream).toContain('org-one-msg');
     expect(fullStream).not.toContain('other-org-secret');
+  });
+
+  it('delivers inbox email replies via encrypted SMTP integration when configured', async () => {
+    await app.db.insert(organizationIntegrations).values({
+      organizationId: orgId,
+      provider: 'smtp',
+      encryptedConfig: encryptSecret(
+        JSON.stringify({
+          smtpHost: 'smtp.example.com',
+          smtpPort: 587,
+          smtpUser: 'care@auralaser.co.in',
+          smtpPass: 'smtp-app-pass',
+        }),
+        TEST_ENV.ENCRYPTION_KEY,
+      ),
+      isEnabled: true,
+    });
+
+    mockSmtp.mockResolvedValueOnce({
+      ok: true,
+      messageId: '<smtp-msg-900@auralaser.co.in>',
+      accepted: ['patient@example.com'],
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/inbox/reply',
+      headers: { cookie: adminCookie },
+      payload: {
+        type: 'email',
+        to: 'patient@example.com',
+        subject: 'Follow-up schedule',
+        message: 'Your consultation is confirmed for Monday.',
+      },
+    });
+
+    expect(res.statusCode).toBe(201);
+    expect(mockSmtp).toHaveBeenCalledTimes(1);
+    expect(res.json().data.status).toBe('sent');
+    expect(res.json().data.externalId).toBe('<smtp-msg-900@auralaser.co.in>');
   });
 });

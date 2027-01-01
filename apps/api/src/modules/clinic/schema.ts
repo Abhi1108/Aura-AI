@@ -277,3 +277,12 @@ export const ReportsQuerySchema = z.object({
 });
 
 export type ReportsQuery = z.infer<typeof ReportsQuerySchema>;
+
+/** Request body for creating a pre-signed S3 upload URL for clinic assets. */
+export const PresignMediaUploadSchema = z.object({
+  folder: z.enum(['logos', 'recordings', 'brochures', 'attachments']).default('attachments'),
+  filename: z.string().trim().min(1).max(160),
+  contentType: z.string().trim().min(3).max(120),
+});
+
+export type PresignMediaUploadBody = z.infer<typeof PresignMediaUploadSchema>;
