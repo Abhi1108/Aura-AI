@@ -1,8 +1,11 @@
 import type { MetadataRoute } from 'next';
+import { resolvePublicSiteUrl } from '@/lib/site-url';
+
+export const dynamic = 'force-dynamic';
 
 /** Generates XML sitemap for public SEO routes. */
-export default function sitemap(): MetadataRoute.Sitemap {
-  const baseUrl = process.env.NEXT_PUBLIC_SITE_URL || 'http://localhost:3000';
+export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
+  const baseUrl = await resolvePublicSiteUrl();
   const now = new Date();
   return [
     { url: `${baseUrl}/book`, lastModified: now, changeFrequency: 'weekly', priority: 1 },

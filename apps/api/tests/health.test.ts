@@ -101,4 +101,17 @@ describe('Health & Error Envelope Routes', () => {
     expect(spec.openapi).toBe('3.0.3');
     expect(spec.info?.title).toBe('Aura AI Platform API');
   });
+
+  it('serves /api/v1/docs without upgrade-insecure-requests when COOKIE_SECURE=false in production', async () => {
+    activeApp = await buildApp({
+      env: { ...TEST_ENV, NODE_ENV: 'production', COOKIE_SECURE: 'false' },
+      dbConnection: createMockDb(true),
+    });
+    const res = await activeApp.inject({ method: 'GET', url: '/api/v1/docs' });
+
+    expect(res.statusCode).toBe(200);
+    const csp = String(res.headers['content-security-policy'] ?? '');
+    expect(csp).not.toContain('upgrade-insecure-requests');
+    expect(res.headers['cross-origin-opener-policy']).toBeUndefined();
+  });
 });

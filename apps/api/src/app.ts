@@ -64,8 +64,19 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     .map((origin) => origin.trim())
     .filter(Boolean);
 
+  const useHttpsHeaders = env.NODE_ENV === 'production' && env.COOKIE_SECURE !== 'false';
+
   await app.register(helmet, {
-    contentSecurityPolicy: env.NODE_ENV === 'production',
+    crossOriginOpenerPolicy: useHttpsHeaders,
+    originAgentCluster: useHttpsHeaders,
+    contentSecurityPolicy:
+      env.NODE_ENV === 'production'
+        ? {
+            directives: {
+              ...(useHttpsHeaders ? {} : { upgradeInsecureRequests: null }),
+            },
+          }
+        : false,
   });
 
   await app.register(cookie);
